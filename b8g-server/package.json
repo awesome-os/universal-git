@@ -1,0 +1,20 @@
+{
+  "name": "@awesome-os/universal-git-b8g-server",
+  "version": "0.0.0-t00000001.00000001.00000001.0",
+  "type": "module",
+  "description": "Zero-dependency Git ↔ B8P CAS ↔ SemVer-Triplet mapping server with nested orgs (GitLab/Google style), SQLite metadata (node:sqlite), issues/labels, notebook previews, and Git Smart HTTP ref discovery.",
+  "exports": {
+    ".": "./src/index.mts",
+    "./cas-store": "./src/cas-store.mts",
+    "./db": "./src/db.mts",
+    "./server": "./src/server.mts"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mts",
+    "start": "node src/index.mts"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT"
+}
