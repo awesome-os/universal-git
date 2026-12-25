@@ -12,6 +12,7 @@ export * from './cas-store.mts';
 export * from './db.mts';
 export * from './elements.mts';
 export * from './ingest.mts';
+export * from './notebook-ingest.mts';
 export * from './server.mts';
 
 function isEntrypoint(): boolean {

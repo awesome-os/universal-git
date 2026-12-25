@@ -9,6 +9,7 @@ import {
   createB8pCasStore,
   createUniversalGitDb,
   decodeB8pFrame,
+  parseStealifyNotebookSource,
   startUniversalGitServer,
 } from '../src/index.mts';
 
@@ -293,4 +294,27 @@ test('persistent SQLite + disk B8P1 CAS survives reopen and serves real git ls-r
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parseStealifyNotebookSource extracts urn, triplet, forkedFrom, and kernels without execution', () => {
+  const sample = `
+    export const notebook = defineStealifyNotebook({
+      urn: 'urn:b8g:nb:awesome-os/demo',
+      title: 'Demo Notebook',
+      triplet: '0.0.0-t83251743.3d690ff6.517cde99.0',
+      forkedFrom: { urn: 'urn:b8g:nb:awesome-os/base', commit: 'abc1234', hash: 'deadbeef' },
+      cells: [
+        { kernel: 'node', source: 'x' },
+        { kernel: 'wasi', source: 'y' },
+        { kernel: 'node', source: 'z' },
+      ],
+    });
+  `;
+  const meta = parseStealifyNotebookSource(sample, 'demo.stealify.ts');
+  assert.equal(meta.urn, 'urn:b8g:nb:awesome-os/demo');
+  assert.equal(meta.title, 'Demo Notebook');
+  assert.equal(meta.triplet, '0.0.0-t83251743.3d690ff6.517cde99.0');
+  assert.equal(meta.forkedFrom, 'urn:b8g:nb:awesome-os/base');
+  assert.deepEqual(meta.kernels, ['node', 'wasi']);
+  assert.ok(meta.markdown.includes('Demo Notebook'));
 });
