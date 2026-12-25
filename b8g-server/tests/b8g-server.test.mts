@@ -112,13 +112,140 @@ test('SQLite DB supports nested orgs, bidirectional Git<->B8P<->Triplet mapping,
     assert.ok(pkt.includes('# service=git-upload-pack'));
     assert.ok(pkt.includes(`${blob.gitOid} refs/heads/main`));
 
-    // HTML portal renders nested orgs + notebook preview + osmium-git-graph SVG
+    // HTML portal renders nested orgs + notebook preview + osmium-git-graph SVG + interactive issues
     const html = await (await fetch(`${srv.url}/`)).text();
     assert.ok(html.includes('awesome-os/capabilities/ui'));
     assert.ok(html.includes('Desktop Overview'));
     assert.ok(html.includes('overview.stealify.md'));
     assert.ok(html.includes('<osmium-git-graph>'));
     assert.ok(html.includes('aria-label="osmium-git-graph"'));
+    assert.ok(html.includes('id="issue-form"'));
+    assert.ok(html.includes('class="label-pill"'));
+  } finally {
+    await srv.close();
+    db.close();
+  }
+});
+
+function pktLine(payload: string): string {
+  const len = Buffer.byteLength(payload, 'utf8') + 4;
+  return len.toString(16).padStart(4, '0') + payload;
+}
+
+test('POST /<org>/<repo>.git/git-receive-pack updates refs and stores raw packfile in B8P1 CAS', async () => {
+  const db = createUniversalGitDb(':memory:');
+  const cas = createB8pCasStore();
+
+  const repo = db.upsertRepo({
+    orgPath: 'awesome-os/core',
+    name: 'demo-repo',
+    triplet: '0.0.0-t00000002.00000003.00000004.0',
+  });
+  const oldOid = '0'.repeat(40);
+  const newOid = 'a'.repeat(40);
+  const packHeader = Buffer.from('PACK\x00\x00\x00\x02\x00\x00\x00\x00synthetic-pack-bytes', 'binary');
+  const cmd = pktLine(`${oldOid} ${newOid} refs/heads/main\0report-status\n`);
+  const body = Buffer.concat([Buffer.from(`${cmd}0000`, 'utf8'), packHeader]);
+
+  const srv = await startUniversalGitServer({ db, cas, port: 0 });
+  try {
+    const res = await fetch(`${srv.url}/awesome-os/core/demo-repo.git/git-receive-pack`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-git-receive-pack-request' },
+      body,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/x-git-receive-pack-result');
+    const resultText = await res.text();
+    assert.equal(resultText, `${pktLine('unpack ok\n')}${pktLine('ok refs/heads/main\n')}0000`);
+
+    const refs = db.listRefs(repo.id);
+    assert.equal(refs.length, 1);
+    assert.equal(refs[0].refName, 'refs/heads/main');
+    assert.equal(refs[0].gitOid, newOid);
+    assert.ok(refs[0].b8pHash, 'expected packfile b8pHash stored on ref');
+
+    assert.equal(cas.count(), 1);
+    const stored = cas.get(refs[0].b8pHash!);
+    assert.equal(stored?.kind, 'artifact');
+    assert.deepEqual(Buffer.from(stored!.payload), packHeader);
+
+    // Zero-SHA deletes ref
+    const delCmd = pktLine(`${newOid} ${oldOid} refs/heads/main\n`);
+    const delRes = await fetch(`${srv.url}/awesome-os/core/demo-repo.git/git-receive-pack`, {
+      method: 'POST',
+      body: Buffer.from(`${delCmd}0000`, 'utf8'),
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(db.listRefs(repo.id).length, 0);
+  } finally {
+    await srv.close();
+    db.close();
+  }
+});
+
+test('POST /api/issues and POST /api/notebooks persist records to SQLite and B8P1 CAS', async () => {
+  const db = createUniversalGitDb(':memory:');
+  const cas = createB8pCasStore();
+
+  const repo = db.upsertRepo({
+    orgPath: 'awesome-os/apps',
+    name: 'notes',
+    triplet: '0.0.0-t11111111.22222222.33333333.0',
+  });
+
+  const srv = await startUniversalGitServer({ db, cas, port: 0 });
+  try {
+    const issueRes = await fetch(`${srv.url}/api/issues`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repo: repo.fullName,
+        title: 'Wire receive-pack',
+        body: 'Store packfile frames in B8P1 CAS.',
+        triplet: repo.triplet,
+        labels: ['git', 'b8p'],
+      }),
+    });
+    assert.equal(issueRes.status, 201);
+    const issueJson = (await issueRes.json()) as {
+      issue: { number: number; title: string; labels: string[]; state: string };
+    };
+    assert.equal(issueJson.issue.number, 1);
+    assert.equal(issueJson.issue.title, 'Wire receive-pack');
+    assert.equal(issueJson.issue.state, 'open');
+    assert.deepEqual(issueJson.issue.labels, ['b8p', 'git']);
+
+    const listIssues = db.listIssues(repo.id, { label: 'b8p' });
+    assert.equal(listIssues.length, 1);
+
+    const nbRes = await fetch(`${srv.url}/api/notebooks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repo: repo.fullName,
+        path: 'guide.stealify.md',
+        title: 'Push Guide',
+        triplet: repo.triplet,
+        markdown: '# Push Guide\n\nRaw packfile framed in B8P1.',
+      }),
+    });
+    assert.equal(nbRes.status, 201);
+    const nbJson = (await nbRes.json()) as {
+      notebook: { path: string; title: string; b8pHash: string };
+      b8pHash: string;
+    };
+    assert.equal(nbJson.notebook.path, 'guide.stealify.md');
+    assert.equal(nbJson.notebook.title, 'Push Guide');
+    assert.equal(nbJson.b8pHash, nbJson.notebook.b8pHash);
+
+    const stored = cas.get(nbJson.b8pHash);
+    assert.equal(stored?.kind, 'notebook');
+    assert.equal(
+      new TextDecoder().decode(stored?.payload),
+      '# Push Guide\n\nRaw packfile framed in B8P1.',
+    );
+    assert.equal(db.findByB8pHash(nbJson.b8pHash)?.kind, 'notebook');
   } finally {
     await srv.close();
     db.close();

@@ -82,6 +82,7 @@ export interface UniversalGitDb {
   getRepo(fullName: string): RepoRow | null;
   listRepos(orgPathPrefix?: string): RepoRow[];
   setRef(repoId: number, refName: string, gitOid: string, b8pHash?: string | null, triplet?: string | null): void;
+  deleteRef(repoId: number, refName: string): void;
   listRefs(repoId: number): RefRow[];
   recordCasObject(row: CasMapRow): void;
   findByGitOid(gitOid: string): CasMapRow | null;
@@ -356,6 +357,9 @@ export function createUniversalGitDb(filename = ':memory:'): UniversalGitDb {
           b8p_hash = excluded.b8p_hash,
           triplet = excluded.triplet
       `).run(repoId, refName, gitOid, b8pHash, triplet);
+    },
+    deleteRef(repoId, refName) {
+      db.prepare('DELETE FROM refs WHERE repo_id = ? AND ref_name = ?').run(repoId, refName);
     },
     listRefs(repoId) {
       return (

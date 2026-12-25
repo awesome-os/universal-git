@@ -4,6 +4,7 @@
  *   - Nested-org Web UI & live `*.stealify.md` notebook previewer
  *   - REST API (`/api/orgs`, `/api/repos`, `/api/issues`, `/api/cas`, `/api/triplets`, `/api/notebooks`)
  *   - Git Smart HTTP ref discovery (`/<org/path>/<repo>.git/info/refs?service=git-upload-pack|git-receive-pack`)
+ *   - Git Smart HTTP push (`POST /<org/path>/<repo>.git/git-receive-pack`) storing raw packfiles framed in B8P1 CAS
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -12,8 +13,64 @@ import type { UniversalGitDb } from './db.mts';
 import { renderGitGraphSvg, UNIVERSAL_GIT_UI_ELEMENTS } from './elements.mts';
 
 function pktLine(payload: string): string {
-  const len = payload.length + 4;
+  const len = Buffer.byteLength(payload, 'utf8') + 4;
   return len.toString(16).padStart(4, '0') + payload;
+}
+
+const ZERO_OID_RE = /^0{40}(0{24})?$/;
+
+interface RefUpdateCommand {
+  readonly oldOid: string;
+  readonly newOid: string;
+  readonly refName: string;
+}
+
+function parseReceivePackBody(buf: Buffer): { commands: RefUpdateCommand[]; packBytes: Uint8Array } {
+  const commands: RefUpdateCommand[] = [];
+  let offset = 0;
+
+  while (offset + 4 <= buf.length) {
+    const lenHex = buf.subarray(offset, offset + 4).toString('ascii');
+    if (lenHex === '0000') {
+      offset += 4;
+      break;
+    }
+    const len = Number.parseInt(lenHex, 16);
+    if (!Number.isFinite(len) || len < 4 || offset + len > buf.length) {
+      break;
+    }
+    const rawLine = buf.subarray(offset + 4, offset + len).toString('utf8');
+    offset += len;
+    const nulIdx = rawLine.indexOf('\0');
+    const cmdPart = (nulIdx >= 0 ? rawLine.slice(0, nulIdx) : rawLine).trim();
+    const parts = cmdPart.split(/\s+/);
+    if (parts.length >= 3) {
+      commands.push({ oldOid: parts[0], newOid: parts[1], refName: parts[2] });
+    }
+  }
+
+  const packBytes = offset < buf.length ? new Uint8Array(buf.subarray(offset)) : new Uint8Array(0);
+  return { commands, packBytes };
+}
+
+function readBodyBuffer(req: http.IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown> | null> {
+  const raw = (await readBodyBuffer(req)).toString('utf8').trim();
+  if (!raw) return null;
+  const parsed: unknown = JSON.parse(raw);
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
 }
 
 function escapeHtml(s: string): string {
@@ -43,7 +100,7 @@ export interface RunningUniversalGitServer {
 export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): http.Server {
   const { db, cas } = opts;
 
-  return http.createServer((req, res) => {
+  return http.createServer(async (req, res) => {
     const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
     const pathname = decodeURIComponent(parsed.pathname);
 
@@ -81,6 +138,54 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
       return;
     }
 
+    // Git Smart HTTP receive-pack: POST /<org/path>/<repo>.git/git-receive-pack
+    // Parses pkt-line ref updates, stores raw trailing packfile bytes framed in B8P1 CAS (kind: 'artifact'),
+    // updates/deletes SQLite refs, and returns pkt-line `unpack ok` + `ok <refName>`.
+    // Note: individual delta-object inflation inside packfiles is a future enhancement.
+    const receivePackMatch = /^\/(.+?)\.git\/git-receive-pack$/.exec(pathname);
+    if (receivePackMatch && req.method === 'POST') {
+      const fullName = receivePackMatch[1];
+      const repo = db.getRepo(fullName);
+      if (!repo) {
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        res.end(`Repository not found: ${fullName}\n`);
+        return;
+      }
+      const body = await readBodyBuffer(req);
+      const { commands, packBytes } = parseReceivePackBody(body);
+
+      let packB8pHash: string | null = null;
+      if (packBytes.byteLength > 0) {
+        const rec = cas.put(packBytes, 'artifact');
+        packB8pHash = rec.b8pHash;
+        db.recordCasObject({
+          b8pHash: rec.b8pHash,
+          gitOid: rec.gitOid,
+          kind: rec.kind,
+          byteLength: rec.byteLength,
+          triplet: repo.triplet,
+        });
+      }
+
+      const responseChunks: string[] = [pktLine('unpack ok\n')];
+      for (const cmd of commands) {
+        if (ZERO_OID_RE.test(cmd.newOid)) {
+          db.deleteRef(repo.id, cmd.refName);
+        } else {
+          db.setRef(repo.id, cmd.refName, cmd.newOid, packB8pHash, repo.triplet);
+        }
+        responseChunks.push(pktLine(`ok ${cmd.refName}\n`));
+      }
+      responseChunks.push('0000');
+
+      res.writeHead(200, {
+        'content-type': 'application/x-git-receive-pack-result',
+        'cache-control': 'no-cache',
+      });
+      res.end(responseChunks.join(''));
+      return;
+    }
+
     // JSON APIs
     if (pathname === '/api/orgs') {
       sendJson(res, 200, { orgs: db.listOrgs() });
@@ -115,6 +220,34 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
       return;
     }
     if (pathname === '/api/issues') {
+      if (req.method === 'POST') {
+        let payload: Record<string, unknown> | null;
+        try {
+          payload = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body.' });
+          return;
+        }
+        const repoName = typeof payload?.repo === 'string' ? payload.repo : '';
+        const title = typeof payload?.title === 'string' ? payload.title.trim() : '';
+        if (!repoName || !title) {
+          sendJson(res, 400, { error: 'Fields "repo" and "title" are required.' });
+          return;
+        }
+        const repo = db.getRepo(repoName);
+        if (!repo) {
+          sendJson(res, 404, { error: `Unknown repo: ${repoName}` });
+          return;
+        }
+        const body = typeof payload?.body === 'string' ? payload.body : '';
+        const triplet = typeof payload?.triplet === 'string' ? payload.triplet : null;
+        const labels = Array.isArray(payload?.labels)
+          ? payload.labels.filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
+          : [];
+        const issue = db.createIssue({ repoId: repo.id, title, body, triplet, labels });
+        sendJson(res, 201, { issue });
+        return;
+      }
       const repoName = parsed.searchParams.get('repo');
       if (!repoName) {
         sendJson(res, 400, { error: 'Query param "repo" is required.' });
@@ -131,6 +264,47 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
       return;
     }
     if (pathname === '/api/notebooks') {
+      if (req.method === 'POST') {
+        let payload: Record<string, unknown> | null;
+        try {
+          payload = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body.' });
+          return;
+        }
+        const repoName = typeof payload?.repo === 'string' ? payload.repo : '';
+        const nbPath = typeof payload?.path === 'string' ? payload.path.trim() : '';
+        const title = typeof payload?.title === 'string' ? payload.title.trim() : '';
+        const markdown = typeof payload?.markdown === 'string' ? payload.markdown : null;
+        if (!repoName || !nbPath || !title || markdown === null) {
+          sendJson(res, 400, { error: 'Fields "repo", "path", "title", and "markdown" are required.' });
+          return;
+        }
+        const repo = db.getRepo(repoName);
+        if (!repo) {
+          sendJson(res, 404, { error: `Unknown repo: ${repoName}` });
+          return;
+        }
+        const triplet = typeof payload?.triplet === 'string' ? payload.triplet : null;
+        const rec = cas.put(markdown, 'notebook');
+        db.recordCasObject({
+          b8pHash: rec.b8pHash,
+          gitOid: rec.gitOid,
+          kind: rec.kind,
+          byteLength: rec.byteLength,
+          triplet,
+        });
+        const notebook = db.upsertNotebook({
+          repoId: repo.id,
+          path: nbPath,
+          title,
+          triplet,
+          b8pHash: rec.b8pHash,
+          markdown,
+        });
+        sendJson(res, 201, { notebook, b8pHash: rec.b8pHash });
+        return;
+      }
       const repoName = parsed.searchParams.get('repo');
       const repo = repoName ? db.getRepo(repoName) : null;
       sendJson(res, 200, { notebooks: db.listNotebooks(repo?.id) });
@@ -141,6 +315,9 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
     const orgs = db.listOrgs();
     const repos = db.listRepos();
     const notebooks = db.listNotebooks();
+    const issuesByRepo = repos.flatMap((r) =>
+      db.listIssues(r.id).map((issue) => ({ repoFullName: r.fullName, issue })),
+    );
     const graphNodes = repos.flatMap((r) =>
       db.listRefs(r.id).map((ref) => ({
         id: `${r.fullName}:${ref.refName}`,
@@ -154,6 +331,21 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
     const elementsBar = UNIVERSAL_GIT_UI_ELEMENTS.map(
       (el) => `<code>${escapeHtml(el.tagName)}</code>`,
     ).join(' · ');
+    const issueListHtml =
+      issuesByRepo
+        .map(({ repoFullName, issue }) => {
+          const labelLinks = issue.labels
+            .map(
+              (l) =>
+                `<a class="label-pill" href="/api/issues?repo=${encodeURIComponent(repoFullName)}&amp;label=${encodeURIComponent(l)}">${escapeHtml(l)}</a>`,
+            )
+            .join(' ');
+          return `<li><strong>#${issue.number}</strong> ${escapeHtml(issue.title)} <small><code>${escapeHtml(repoFullName)}</code></small> ${labelLinks}</li>`;
+        })
+        .join('') || '<li><em>No issues yet.</em></li>';
+    const repoOptionsHtml = repos
+      .map((r) => `<option value="${escapeHtml(r.fullName)}">${escapeHtml(r.fullName)}</option>`)
+      .join('');
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -171,18 +363,58 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
   code, pre { font-family: ui-monospace, monospace; font-size: 12px; color: #cbd5e1; }
   pre { background: #070b16; padding: 10px; border-radius: 6px; overflow: auto; }
   a { color: #7dd3fc; }
-  osmium-git-graph, osmium-org-tree, osmium-notebook-preview { display: block; }
+  .label-pill { display: inline-block; background: #1e293b; border: 1px solid #38bdf8; border-radius: 999px; padding: 1px 7px; font-size: 11px; text-decoration: none; margin-left: 4px; }
+  .issue-form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .issue-form input, .issue-form select, .issue-form button { background: #070b16; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+  .issue-form button { background: #0284c7; border-color: #38bdf8; cursor: pointer; }
+  osmium-git-graph, osmium-org-tree, osmium-issue-list, osmium-notebook-preview { display: block; }
 </style>
 </head>
 <body>
   <h1>universal-git · B8P CAS &amp; SemVer-Triplet Control Plane</h1>
   <div class="sub">Nested orgs (GitLab/Google style) · SQLite (<code>node:sqlite</code>) · B8P1 CAS (${cas.count()} objects) · Elements: ${elementsBar} · <a href="/api/orgs">/api/orgs</a> · <a href="/api/repos">/api/repos</a> · <a href="/api/cas">/api/cas</a> · <a href="/api/notebooks">/api/notebooks</a></div>
-  <div class="card" style="margin-bottom:14px"><h2>Git &amp; Triplet Graph (<code>osmium-git-graph</code>)</h2><osmium-git-graph>${graphSvg}</osmium-git-graph></div>
+  <div class="card" style="margin-bottom:14px">
+    <h2>Git &amp; Triplet Graph (<code>osmium-git-graph</code>)</h2>
+    <osmium-git-graph>${graphSvg}
+      <osmium-issue-list style="margin-top:12px">
+        <ul>${issueListHtml}</ul>
+        <form id="issue-form" class="issue-form" action="/api/issues" method="post">
+          <select name="repo" aria-label="Repository">${repoOptionsHtml}</select>
+          <input name="title" placeholder="New issue title" required />
+          <input name="labels" placeholder="Labels (comma-separated)" />
+          <button type="submit">Create Issue</button>
+          <span id="issue-status" style="font-size:12px;color:#34d399"></span>
+        </form>
+      </osmium-issue-list>
+    </osmium-git-graph>
+  </div>
   <div class="grid">
     <div class="card"><h2>Nested Orgs (${orgs.length})</h2><osmium-org-tree><ul>${orgs.map((o) => `<li><code>${escapeHtml(o.fullPath)}</code></li>`).join('')}</ul></osmium-org-tree></div>
     <div class="card"><h2>Repos (${repos.length})</h2><ul>${repos.map((r) => `<li><code>${escapeHtml(r.fullName)}</code> ${r.triplet ? `<small>${escapeHtml(r.triplet)}</small>` : ''}</li>`).join('')}</ul></div>
     <div class="card"><h2>Notebooks (${notebooks.length})</h2><osmium-notebook-preview>${notebooks.map((n) => `<div><strong>${escapeHtml(n.title)}</strong> (<code>${escapeHtml(n.path)}</code>)<pre>${escapeHtml(n.markdown)}</pre></div>`).join('') || '<em>No notebooks indexed yet.</em>'}</osmium-notebook-preview></div>
   </div>
+  <script>
+    const form = document.getElementById('issue-form');
+    if (form) {
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(form);
+        const labels = String(fd.get('labels') || '').split(',').map((s) => s.trim()).filter(Boolean);
+        const status = document.getElementById('issue-status');
+        const res = await fetch('/api/issues', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ repo: fd.get('repo'), title: fd.get('title'), labels }),
+        });
+        if (res.ok) {
+          if (status) status.textContent = 'Created! Reloading...';
+          location.reload();
+        } else if (status) {
+          status.textContent = 'Failed: ' + res.status;
+        }
+      });
+    }
+  </script>
 </body>
 </html>`;
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
