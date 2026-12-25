@@ -14,6 +14,7 @@ export * from './elements.mts';
 export * from './ingest.mts';
 export * from './notebook-ingest.mts';
 export * from './server.mts';
+export * from './sync-github.mts';
 
 function isEntrypoint(): boolean {
   if (!process.argv[1]) return false;

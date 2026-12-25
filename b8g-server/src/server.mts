@@ -7,10 +7,21 @@
  *   - Git Smart HTTP push (`POST /<org/path>/<repo>.git/git-receive-pack`) storing raw packfiles framed in B8P1 CAS
  */
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { B8pCasStore } from './cas-store.mts';
 import type { UniversalGitDb } from './db.mts';
 import { renderGitGraphSvg, UNIVERSAL_GIT_UI_ELEMENTS } from './elements.mts';
+
+/** Builds a valid empty Git PACK v2 frame (header + 20-byte SHA-1 trailer). */
+function buildEmptyPackV2(): Buffer {
+  const header = Buffer.alloc(12);
+  header.write('PACK', 0, 'ascii');
+  header.writeUInt32BE(2, 4); // version 2
+  header.writeUInt32BE(0, 8); // 0 objects
+  const trailer = createHash('sha1').update(header).digest();
+  return Buffer.concat([header, trailer]);
+}
 
 function pktLine(payload: string): string {
   const len = Buffer.byteLength(payload, 'utf8') + 4;
@@ -86,9 +97,22 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body, null, 2));
 }
 
+export interface PushVerifyContext {
+  readonly repoFullName: string;
+  readonly commands: readonly RefUpdateCommand[];
+  readonly packB8pHash: string | null;
+}
+
+export interface PushVerifyResult {
+  readonly ok: boolean;
+  readonly reason?: string;
+}
+
 export interface UniversalGitServerOptions {
   readonly db: UniversalGitDb;
   readonly cas: B8pCasStore;
+  /** Optional lightweight local verification hook invoked on `git-receive-pack` push. */
+  readonly onPushVerify?: (ctx: PushVerifyContext) => Promise<PushVerifyResult> | PushVerifyResult;
 }
 
 export interface RunningUniversalGitServer {
@@ -167,8 +191,16 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
         });
       }
 
+      const verifyResult = opts.onPushVerify
+        ? await opts.onPushVerify({ repoFullName: repo.fullName, commands, packB8pHash })
+        : { ok: true };
+
       const responseChunks: string[] = [pktLine('unpack ok\n')];
       for (const cmd of commands) {
+        if (!verifyResult.ok) {
+          responseChunks.push(pktLine(`ng ${cmd.refName} ${verifyResult.reason ?? 'verify-failed'}\n`));
+          continue;
+        }
         if (ZERO_OID_RE.test(cmd.newOid)) {
           db.deleteRef(repo.id, cmd.refName);
         } else {
@@ -183,6 +215,55 @@ export function createUniversalGitHttpServer(opts: UniversalGitServerOptions): h
         'cache-control': 'no-cache',
       });
       res.end(responseChunks.join(''));
+      return;
+    }
+
+    // Git Smart HTTP upload-pack: POST /<org/path>/<repo>.git/git-upload-pack
+    // Supports `command=ls-refs` (v2) and `want <oid>` (returning NAK + stored B8P1 pack bytes or valid empty PACK v2).
+    const uploadPackMatch = /^\/(.+?)\.git\/git-upload-pack$/.exec(pathname);
+    if (uploadPackMatch && req.method === 'POST') {
+      const fullName = uploadPackMatch[1];
+      const repo = db.getRepo(fullName);
+      if (!repo) {
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        res.end(`Repository not found: ${fullName}\n`);
+        return;
+      }
+      const reqText = (await readBodyBuffer(req)).toString('utf8');
+      const refs = db.listRefs(repo.id);
+
+      if (reqText.includes('command=ls-refs')) {
+        const out = refs.map((r) => pktLine(`${r.gitOid} ${r.refName}\n`)).join('') + '0000';
+        res.writeHead(200, {
+          'content-type': 'application/x-git-upload-pack-result',
+          'cache-control': 'no-cache',
+        });
+        res.end(out);
+        return;
+      }
+
+      const wantMatch = /want\s+([0-9a-f]{40,64})/i.exec(reqText);
+      let packBytes: Buffer | null = null;
+      if (wantMatch) {
+        const refWithPack = refs.find((r) => r.gitOid === wantMatch[1] && r.b8pHash);
+        const mapped = refWithPack?.b8pHash
+          ? cas.get(refWithPack.b8pHash)
+          : (() => {
+              const row = db.findByGitOid(wantMatch[1]);
+              return row ? cas.get(row.b8pHash) : null;
+            })();
+        if (mapped && mapped.payload.byteLength >= 4 && Buffer.from(mapped.payload.subarray(0, 4)).toString('ascii') === 'PACK') {
+          packBytes = Buffer.from(mapped.payload);
+        }
+      }
+
+      const nak = Buffer.from(pktLine('NAK\n'), 'ascii');
+      const payload = packBytes ?? buildEmptyPackV2();
+      res.writeHead(200, {
+        'content-type': 'application/x-git-upload-pack-result',
+        'cache-control': 'no-cache',
+      });
+      res.end(Buffer.concat([nak, payload]));
       return;
     }
 

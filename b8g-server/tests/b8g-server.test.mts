@@ -11,6 +11,7 @@ import {
   decodeB8pFrame,
   parseStealifyNotebookSource,
   startUniversalGitServer,
+  syncGitHubRepos,
 } from '../src/index.mts';
 
 const execFileAsync = promisify(execFile);
@@ -317,4 +318,75 @@ test('parseStealifyNotebookSource extracts urn, triplet, forkedFrom, and kernels
   assert.equal(meta.forkedFrom, 'urn:b8g:nb:awesome-os/base');
   assert.deepEqual(meta.kernels, ['node', 'wasi']);
   assert.ok(meta.markdown.includes('Demo Notebook'));
+});
+
+test('POST git-upload-pack (ls-refs + want), onPushVerify hook, and syncGitHubRepos', async () => {
+  const db = createUniversalGitDb(':memory:');
+  const cas = createB8pCasStore();
+
+  // Offline idempotent sync across 3 orgs
+  const synced = await syncGitHubRepos(
+    ['awesome-os/infra', 'stealify/b8g', 'dockerimages/awesome-os'],
+    db,
+    cas,
+    (full) => {
+      const [org, name] = full.split('/');
+      return {
+        org,
+        name,
+        defaultBranch: 'main',
+        headSha: 'a'.repeat(40),
+        triplet: org === 'awesome-os' ? '0.0.0-t00000001.00000002.00000003.0' : null,
+        issues: [{ title: `Track ${name}`, labels: [org] }],
+      };
+    },
+  );
+  assert.equal(synced.syncedRepos, 3);
+  assert.equal(synced.syncedRefs, 3);
+  assert.equal(synced.syncedIssues, 3);
+
+  const repo = db.getRepo('awesome-os/infra')!;
+  const srv = await startUniversalGitServer({
+    db,
+    cas,
+    port: 0,
+    onPushVerify: ({ commands }) =>
+      commands.some((c) => c.refName.includes('blocked'))
+        ? { ok: false, reason: 'policy-blocked' }
+        : { ok: true },
+  });
+  try {
+    // 1. upload-pack ls-refs
+    const lsRes = await fetch(`${srv.url}/awesome-os/infra.git/git-upload-pack`, {
+      method: 'POST',
+      body: '0014command=ls-refs\n0000',
+    });
+    assert.equal(lsRes.status, 200);
+    const lsText = await lsRes.text();
+    assert.ok(lsText.includes(`${'a'.repeat(40)} refs/heads/main`));
+
+    // 2. upload-pack want returns NAK + valid PACK v2 header
+    const wantRes = await fetch(`${srv.url}/awesome-os/infra.git/git-upload-pack`, {
+      method: 'POST',
+      body: `0032want ${'a'.repeat(40)}\n00000009done\n`,
+    });
+    assert.equal(wantRes.status, 200);
+    const wantBuf = Buffer.from(await wantRes.arrayBuffer());
+    assert.ok(wantBuf.toString('ascii').includes('NAK\nPACK'));
+
+    // 3. onPushVerify rejects blocked ref without mutating SQLite
+    const badCmd = `${'0'.repeat(40)} ${'b'.repeat(40)} refs/heads/blocked\n`;
+    const pktBad = (badCmd.length + 4).toString(16).padStart(4, '0') + badCmd + '0000';
+    const rejRes = await fetch(`${srv.url}/awesome-os/infra.git/git-receive-pack`, {
+      method: 'POST',
+      body: pktBad,
+    });
+    assert.equal(rejRes.status, 200);
+    const rejText = await rejRes.text();
+    assert.ok(rejText.includes('ng refs/heads/blocked policy-blocked'));
+    assert.equal(db.listRefs(repo.id).some((r) => r.refName === 'refs/heads/blocked'), false);
+  } finally {
+    await srv.close();
+    db.close();
+  }
 });
