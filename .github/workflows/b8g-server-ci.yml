@@ -1,0 +1,51 @@
+name: b8g-server CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'b8g-server/**'
+      - '.github/workflows/b8g-server-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'b8g-server/**'
+      - '.github/workflows/b8g-server-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test b8g-server (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Run b8g-server tests (with timing)
+        shell: bash
+        working-directory: b8g-server
+        run: |
+          node -e '
+            const { spawnSync } = require("node:child_process");
+            const t0 = performance.now();
+            const r = spawnSync("npm", ["test"], { stdio: "inherit", shell: process.platform === "win32" });
+            const ms = (performance.now() - t0).toFixed(1);
+            const line = `[timing] b8g-server npm test -> ${ms} ms (${r.status === 0 ? "PASS" : "FAIL"})`;
+            console.log(line);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              require("node:fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${line}\n`);
+            }
+            process.exit(r.status ?? 1);
+          '

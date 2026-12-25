@@ -11,6 +11,7 @@ import { startUniversalGitServer } from './server.mts';
 export * from './cas-store.mts';
 export * from './db.mts';
 export * from './elements.mts';
+export * from './ingest.mts';
 export * from './server.mts';
 
 function isEntrypoint(): boolean {
