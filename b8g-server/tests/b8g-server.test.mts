@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import {
   createB8pCasStore,
   createUniversalGitDb,
   decodeB8pFrame,
   startUniversalGitServer,
 } from '../src/index.mts';
+
+const execFileAsync = promisify(execFile);
 
 test('B8P CAS store round-trips framed objects both in memory and on disk', () => {
   const dir = mkdtempSync(join(tmpdir(), 'b8p-cas-'));
@@ -249,5 +253,44 @@ test('POST /api/issues and POST /api/notebooks persist records to SQLite and B8P
   } finally {
     await srv.close();
     db.close();
+  }
+});
+
+test('persistent SQLite + disk B8P1 CAS survives reopen and serves real git ls-remote', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ugit-persist-'));
+  const dbPath = join(dir, 'universal-git.sqlite');
+  const casDir = join(dir, 'b8p-cas');
+  try {
+    const db1 = createUniversalGitDb(dbPath);
+    const cas1 = createB8pCasStore(casDir);
+    const blob = cas1.put('persist-me', 'blob');
+    const repo = db1.upsertRepo({
+      orgPath: 'awesome-os/toolchain',
+      name: 'persist-demo',
+      triplet: '0.0.0-t11223344.55667788.99aabbcc.0',
+      headCommit: blob.gitOid,
+      headB8pHash: blob.b8pHash,
+    });
+    db1.setRef(repo.id, 'refs/heads/main', blob.gitOid, blob.b8pHash, repo.triplet);
+    db1.close();
+
+    const db2 = createUniversalGitDb(dbPath);
+    const cas2 = createB8pCasStore(casDir);
+    assert.equal(cas2.has(blob.b8pHash), true);
+    const srv = await startUniversalGitServer({ db: db2, cas: cas2, port: 0 });
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['ls-remote', `${srv.url}/awesome-os/toolchain/persist-demo.git`],
+        { encoding: 'utf8', timeout: 10000 },
+      );
+      assert.ok(stdout.includes(blob.gitOid));
+      assert.ok(stdout.includes('refs/heads/main'));
+    } finally {
+      await srv.close();
+      db2.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
