@@ -1,0 +1,17 @@
+name: Baseline Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    uses: awesome-os/maintenance-workflows/.github/workflows/baseline-gate.yml@main
+    with:
+      working_directory: b8g-server
