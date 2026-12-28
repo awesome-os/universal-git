@@ -67,6 +67,12 @@ export interface NotebookRow {
   readonly markdown: string;
 }
 
+export interface StorageEntryRow {
+  readonly key: string;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
 export interface UniversalGitDb {
   ensureOrgPath(fullPath: string, description?: string): OrgRow;
   listOrgs(): OrgRow[];
@@ -106,6 +112,11 @@ export interface UniversalGitDb {
     markdown: string;
   }): NotebookRow;
   listNotebooks(repoId?: number): NotebookRow[];
+  putStorageEntry(key: string, sha256: string, bytes: number): void;
+  getStorageEntry(key: string): StorageEntryRow | null;
+  hasStorageEntry(key: string): boolean;
+  deleteStorageEntry(key: string): boolean;
+  listStorageKeys(prefix?: string): string[];
   close(): void;
 }
 
@@ -184,6 +195,12 @@ CREATE TABLE IF NOT EXISTS notebooks (
   b8p_hash TEXT NOT NULL,
   markdown TEXT NOT NULL,
   UNIQUE (repo_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS b8g_storage_entries (
+  key TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  bytes INTEGER NOT NULL
 );
 `;
 
@@ -498,6 +515,49 @@ export function createUniversalGitDb(filename = ':memory:'): UniversalGitDb {
         b8pHash: String(row.b8p_hash),
         markdown: String(row.markdown),
       }));
+    },
+    putStorageEntry(key, sha256, bytes) {
+      db.prepare(`
+        INSERT INTO b8g_storage_entries (key, sha256, bytes)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          sha256 = excluded.sha256,
+          bytes = excluded.bytes
+      `).run(key, sha256, bytes);
+    },
+    getStorageEntry(key) {
+      const row = db
+        .prepare('SELECT key, sha256, bytes FROM b8g_storage_entries WHERE key = ?')
+        .get(key) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        key: String(row.key),
+        sha256: String(row.sha256),
+        bytes: Number(row.bytes),
+      };
+    },
+    hasStorageEntry(key) {
+      const row = db
+        .prepare('SELECT 1 AS found FROM b8g_storage_entries WHERE key = ? LIMIT 1')
+        .get(key) as { found: number } | undefined;
+      return row !== undefined;
+    },
+    deleteStorageEntry(key) {
+      const res = db.prepare('DELETE FROM b8g_storage_entries WHERE key = ?').run(key);
+      return Number(res.changes) > 0;
+    },
+    listStorageKeys(prefix) {
+      if (!prefix) {
+        const rows = db
+          .prepare('SELECT key FROM b8g_storage_entries ORDER BY key ASC')
+          .all() as Array<{ key: string }>;
+        return rows.map((r) => String(r.key));
+      }
+      const escaped = prefix.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const rows = db
+        .prepare("SELECT key FROM b8g_storage_entries WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC")
+        .all(`${escaped}%`) as Array<{ key: string }>;
+      return rows.map((r) => String(r.key));
     },
     close: () => db.close(),
   };
